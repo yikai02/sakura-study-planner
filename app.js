@@ -144,6 +144,9 @@ function saveAppSettings() {
   } catch (e) {}
   applyTheme();
   updateAtmosphereUi();
+  if (typeof syncSakuraPetalsLoop === 'function') {
+    syncSakuraPetalsLoop();
+  }
 }
 
 function applyTheme() {
@@ -211,6 +214,9 @@ if (typeof window !== 'undefined') {
 /* ==========================================================================
    微飄落背景 Canvas 動效 (僅於淺色主題且手動開啟時啟用)
    ========================================================================== */
+let sakuraPetalRafId = null;
+let syncSakuraPetalsLoop = null;
+
 function initSakuraPetalsCanvas() {
   try {
     if (typeof document === 'undefined' || typeof window === 'undefined') return;
@@ -242,10 +248,23 @@ function initSakuraPetalsCanvas() {
       });
     }
 
+    function shouldAnimatePetals() {
+      return appSettings.petals === 'on'
+        && normalizeThemeKey(appSettings.theme) !== 'ink'
+        && !document.hidden;
+    }
+
+    function stopPetalsLoop() {
+      if (sakuraPetalRafId !== null && typeof cancelAnimationFrame !== 'undefined') {
+        cancelAnimationFrame(sakuraPetalRafId);
+      }
+      sakuraPetalRafId = null;
+      ctx.clearRect(0, 0, width, height);
+    }
+
     function renderPetals() {
-      if (appSettings.petals !== 'on' || normalizeThemeKey(appSettings.theme) === 'ink') {
-        ctx.clearRect(0, 0, width, height);
-        if (typeof requestAnimationFrame !== 'undefined') requestAnimationFrame(renderPetals);
+      if (!shouldAnimatePetals()) {
+        stopPetalsLoop();
         return;
       }
 
@@ -277,11 +296,21 @@ function initSakuraPetalsCanvas() {
         }
       }
       if (typeof requestAnimationFrame !== 'undefined') {
-        requestAnimationFrame(renderPetals);
+        sakuraPetalRafId = requestAnimationFrame(renderPetals);
       }
     }
 
-    renderPetals();
+    syncSakuraPetalsLoop = function () {
+      if (shouldAnimatePetals()) {
+        if (sakuraPetalRafId === null && typeof requestAnimationFrame !== 'undefined') {
+          sakuraPetalRafId = requestAnimationFrame(renderPetals);
+        }
+      } else {
+        stopPetalsLoop();
+      }
+    };
+
+    syncSakuraPetalsLoop();
   } catch (err) {
     console.warn('Canvas init non-critical error:', err);
   }
@@ -1312,10 +1341,123 @@ function normalizeTimeInput(str) {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 }
 
+// 效能與中文輸入法 (IME) 保護工具：防抖寫入本機、防組字誤送、防背景同步覆蓋焦點
+let pendingSaveTimer = null;
+let pendingSaveArgs = null;
+let pendingRemoteRender = false;
+const deferredUiTimers = {};
+
+function isImeComposingEvent(e) {
+  return Boolean(e && (e.isComposing || e.keyCode === 229));
+}
+
+function isUserEditingText() {
+  if (typeof document === 'undefined') return false;
+  const active = document.activeElement;
+  if (!active || active === document.body || active === document.documentElement) return false;
+  const tag = (active.tagName || '').toUpperCase();
+  if (tag === 'TEXTAREA') return true;
+  if (active.isContentEditable) return true;
+  if (tag === 'INPUT') {
+    const type = String(active.type || 'text').toLowerCase();
+    return !['checkbox', 'radio', 'button', 'submit', 'reset', 'range', 'color', 'file'].includes(type);
+  }
+  return false;
+}
+
+function isElementContainingActiveFocus(containerId) {
+  if (typeof document === 'undefined' || !containerId) return false;
+  const active = document.activeElement;
+  if (!active) return false;
+  const el = document.getElementById(containerId);
+  if (!el) return false;
+  return el === active || (typeof el.contains === 'function' && el.contains(active));
+}
+
+function scheduleDeferredSecondaryUiSync(key, fn, delayMs = 220) {
+  if (deferredUiTimers[key]) {
+    clearTimeout(deferredUiTimers[key]);
+  }
+  deferredUiTimers[key] = setTimeout(() => {
+    delete deferredUiTimers[key];
+    try { fn(); } catch (err) { console.warn('Deferred UI sync warning:', err); }
+  }, delayMs);
+}
+
+function saveStateDebounced(showIndicator = true, broadcastToRoom = true, delayMs = 280) {
+  pendingSaveArgs = {
+    showIndicator: pendingSaveArgs ? (pendingSaveArgs.showIndicator || showIndicator) : showIndicator,
+    broadcastToRoom: pendingSaveArgs ? (pendingSaveArgs.broadcastToRoom || broadcastToRoom) : broadcastToRoom
+  };
+  if (pendingSaveTimer) {
+    clearTimeout(pendingSaveTimer);
+  }
+  pendingSaveTimer = setTimeout(() => {
+    const args = pendingSaveArgs || { showIndicator: true, broadcastToRoom: true };
+    pendingSaveTimer = null;
+    pendingSaveArgs = null;
+    saveState(args.showIndicator, args.broadcastToRoom);
+  }, delayMs);
+}
+
+function flushPendingSaveState() {
+  if (!pendingSaveTimer && !pendingSaveArgs) return;
+  const args = pendingSaveArgs || { showIndicator: true, broadcastToRoom: true };
+  if (pendingSaveTimer) {
+    clearTimeout(pendingSaveTimer);
+    pendingSaveTimer = null;
+  }
+  pendingSaveArgs = null;
+  saveState(args.showIndicator, args.broadcastToRoom);
+}
+
+function renderActiveVisibleViewOnly() {
+  if (typeof document === 'undefined') return;
+  renderEditableMetadataDom();
+  if (isClassicTimerLayout()) {
+    renderQuickTimerView();
+    updateActiveTimerBanner();
+  }
+  if (currentActiveTab === 'home') {
+    if (!isElementContainingActiveFocus('homeSlotsList') && !isElementContainingActiveFocus('homeExtraTasksList')) {
+      renderHomeView();
+    }
+  } else if (currentActiveTab === 'calendar-schedule') {
+    if (currentCalendarViewMode === 'week') {
+      if (!isElementContainingActiveFocus('calendarWeekGrid')) renderCalendarWeekView();
+    } else {
+      if (!isElementContainingActiveFocus('notionCalendarGrid')) renderPureCalendarTable();
+    }
+  } else if (currentActiveTab === 'memo-goals') {
+    if (!isElementContainingActiveFocus('milestonesGrid') && !isElementContainingActiveFocus('studyNotesGrid')) {
+      renderMemoGoalsView();
+    }
+  } else if (currentActiveTab === 'daily-plan') {
+    if (!isElementContainingActiveFocus('dailyFocusTableBody')) renderDailyFocusScheduleTable();
+  } else if (currentActiveTab === 'statistics-dashboard') {
+    renderAllStatistics();
+  }
+  const dayModal = document.getElementById('notionDayModal');
+  if (dayModal && !dayModal.classList.contains('hidden') && !isElementContainingActiveFocus('notionDayModal')) {
+    renderDailyPlanView();
+  }
+}
+
+function applyPendingRemoteRenderIfIdle() {
+  if (!pendingRemoteRender || isUserEditingText()) return;
+  pendingRemoteRender = false;
+  renderActiveVisibleViewOnly();
+}
+
 /**
  * 儲存狀態至 localStorage，若已進入共同讀書房則自動即時廣播給所有成員
  */
 function saveState(showIndicator = true, broadcastToRoom = true) {
+  if (pendingSaveTimer) {
+    clearTimeout(pendingSaveTimer);
+    pendingSaveTimer = null;
+  }
+  pendingSaveArgs = null;
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
     if (appState && Array.isArray(appState.milestones)) {
@@ -2593,6 +2735,7 @@ function initCurrentActiveDay() {
 }
 
 function switchMainTab(tabId) {
+  flushPendingSaveState();
   currentActiveTab = tabId;
   const navBtns = document.querySelectorAll('.tab-nav-btn');
   navBtns.forEach(btn => {
@@ -2619,8 +2762,10 @@ function switchMainTab(tabId) {
     railEl.classList.toggle('mobile-rail-active', tabId === 'quick-timer');
   }
 
-  // 僅刷新左欄計時顯示文字，絕不重置或中斷正在倒數/正計時的狀態與時間戳
-  renderQuickTimerView();
+  // 僅於經典計時版更新左欄計時文字，純淨行事曆版避免多餘 DOM 掃描
+  if (isClassicTimerLayout()) {
+    renderQuickTimerView();
+  }
 
   if (tabId === 'home') {
     renderHomeView();
@@ -2647,26 +2792,49 @@ function changeDailyPlanDay(targetDayKey) {
   renderDailyPlanView(calendarEditorDayKey);
 }
 
+function highlightSelectedCalendarDayCell(dayKey) {
+  const gridEl = document.getElementById('notionCalendarGrid');
+  if (!gridEl) return;
+  gridEl.querySelectorAll('.notion-cal-cell.is-selected-day').forEach(el => {
+    el.classList.remove('is-selected-day');
+  });
+  const targetCell = gridEl.querySelector(`[data-cal-cell-day="${CSS.escape(String(dayKey))}"]`);
+  if (targetCell) {
+    targetCell.classList.add('is-selected-day');
+  }
+}
+
 function openCalendarDayEditor(dayKey) {
+  flushPendingSaveState();
   calendarEditorDayKey = dayKey;
-  renderPureCalendarTable();
+  highlightSelectedCalendarDayCell(dayKey);
   renderDailyPlanView(dayKey);
   const modal = document.getElementById('notionDayModal');
   if (modal) {
     modal.classList.remove('hidden');
     const memo = document.getElementById('dailyCalendarInput');
-    if (memo) setTimeout(() => memo.focus(), 80);
+    if (memo) setTimeout(() => memo.focus(), 60);
   }
 }
 
 function closeCalendarDayEditor() {
+  flushPendingSaveState();
   const modal = document.getElementById('notionDayModal');
   if (modal) {
     modal.classList.add('hidden');
   }
-  renderPureCalendarTable();
-  if (currentActiveTab === 'memo-goals') {
+  if (currentActiveTab === 'calendar-schedule') {
+    if (currentCalendarViewMode === 'week') {
+      renderCalendarWeekView();
+    } else {
+      renderPureCalendarTable();
+    }
+  } else if (currentActiveTab === 'home') {
+    renderHomeView();
+  } else if (currentActiveTab === 'memo-goals') {
     renderMemoGoalsView();
+  } else if (currentActiveTab === 'daily-plan') {
+    renderDailyFocusScheduleTable();
   }
 }
 
@@ -4946,6 +5114,7 @@ function openNotionNoteModal(noteId) {
 }
 
 function closeNotionNoteModal() {
+  flushPendingSaveState();
   const modal = document.getElementById('notionNoteModal');
   if (modal) modal.classList.add('hidden');
   currentEditingNoteModalId = null;
@@ -5058,10 +5227,19 @@ function renderMainScheduleTable() {
   if (!calendarEditorDayKey) {
     calendarEditorDayKey = getTodayDayCountdown();
   }
-  renderPureCalendarTable();
-  renderCalendarWeekView();
-  renderDailyPlanView(calendarEditorDayKey);
-  renderDailyFocusScheduleTable();
+  if (currentCalendarViewMode === 'week') {
+    renderCalendarWeekView();
+  } else {
+    renderPureCalendarTable();
+  }
+  const dayModal = document.getElementById('notionDayModal');
+  if (dayModal && !dayModal.classList.contains('hidden')) {
+    renderDailyPlanView(calendarEditorDayKey);
+  }
+  const dailyPane = document.getElementById('tabDailyPlan');
+  if (dailyPane && dailyPane.classList.contains('active')) {
+    renderDailyFocusScheduleTable();
+  }
 }
 
 function buildSlotCellHtml(dayCountdown, slotKey, slot) {
@@ -5453,18 +5631,30 @@ function checkAndAutoFinalizeOvernightSlots() {
 function startGlobalTimerTicker() {
   if (timerIntervalId) clearInterval(timerIntervalId);
   let lastMinuteBucket = -1;
+  let lastOvernightCheckIso = '';
+  let lastHomeClockStr = '';
 
   timerIntervalId = setInterval(() => {
-    checkAndAutoFinalizeOvernightSlots();
     const active = findActiveTimerSlot();
-    updateActiveTimerBanner(active);
-    updateQuickTimerDom();
+    const todayIsoNow = getTodayIsoString();
+    if (active || lastOvernightCheckIso !== todayIsoNow) {
+      lastOvernightCheckIso = todayIsoNow;
+      checkAndAutoFinalizeOvernightSlots();
+    }
+    if (isClassicTimerLayout()) {
+      updateActiveTimerBanner(active);
+      updateQuickTimerDom();
+    }
 
     if (currentActiveTab === 'home') {
       const liveClockEl = document.getElementById('homeLiveClock');
       if (liveClockEl) {
         const now = new Date();
-        liveClockEl.textContent = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
+        const clockText = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
+        if (clockText !== lastHomeClockStr) {
+          lastHomeClockStr = clockText;
+          liveClockEl.textContent = clockText;
+        }
       }
       if (active && active.slot.timerStatus === 'paused') {
         const homeShortRestEl = document.getElementById('homeStatShortRest');
@@ -5472,7 +5662,7 @@ function startGlobalTimerTicker() {
           homeShortRestEl.textContent = formatMsToClock(getSlotShortRestLiveMs(active.slot));
         }
       }
-    } else if (currentActiveTab === 'calendar-schedule' || currentActiveTab === 'daily-plan') {
+    } else if (active && (currentActiveTab === 'calendar-schedule' || currentActiveTab === 'daily-plan')) {
       updateDailyPlanLiveClocks(active);
     }
 
@@ -5673,9 +5863,11 @@ function setupEventListeners() {
       if (!subj || !phaseKey) return;
       if (!appState.goals[subj]) appState.goals[subj] = {};
       appState.goals[subj][phaseKey] = target.value;
-      saveState();
+      appState.updatedAt = Date.now();
+      if (isImeComposingEvent(e)) return;
+      saveStateDebounced();
       if (currentRoomId && !isReceivingRemoteUpdate) {
-        broadcastRoomDelta({ kind: 'goal', subj, phaseKey, val: target.value });
+        broadcastRoomDeltaDebounced({ kind: 'goal', subj, phaseKey, val: target.value });
       }
     });
   }
@@ -5734,8 +5926,11 @@ function setupEventListeners() {
         day[slotKey].task = inp.value;
         day[slotKey].updatedAt = nowTs;
         appState.updatedAt = nowTs;
-        saveState();
-        refreshSlotDom(day, slotKey);
+        if (isImeComposingEvent(e)) return;
+        saveStateDebounced();
+        if (isClassicTimerLayout()) {
+          scheduleDeferredSecondaryUiSync(`slotDom-${dayKey}-${slotKey}`, () => refreshSlotDom(day, slotKey), 240);
+        }
         if (currentRoomId && !isReceivingRemoteUpdate) {
           broadcastRoomDeltaDebounced({ kind: 'task', day: dayKey, slot: slotKey, val: inp.value, updatedAt: nowTs });
         }
@@ -5768,6 +5963,7 @@ function setupEventListeners() {
     });
 
     dailyFocusTableBody.addEventListener('keydown', (e) => {
+      if (isImeComposingEvent(e)) return;
       if (e.key === 'Enter' || e.key === ' ') {
         const openEditorEl = e.target.closest('[data-open-day-editor]');
         if (openEditorEl && openEditorEl.dataset.openDayEditor) {
@@ -5943,7 +6139,8 @@ function setupEventListeners() {
         day[slotKey].task = target.value;
         day[slotKey].updatedAt = nowTs;
         appState.updatedAt = nowTs;
-        saveState();
+        if (isImeComposingEvent(e)) return;
+        saveStateDebounced();
         const editorDay = getCalendarEditorDay();
         if (editorDay && String(editorDay.dayCountdown) === String(dayCountdown)) {
           const dailyCard = document.getElementById(`daily-card-${dayCountdown}-${slotKey}`);
@@ -6024,8 +6221,12 @@ function setupEventListeners() {
   const searchInput = document.getElementById('searchScheduleInput');
   if (searchInput) {
     searchInput.addEventListener('input', (e) => {
+      if (isImeComposingEvent(e)) return;
       currentSearchQuery = e.target.value.trim();
-      renderPureCalendarTable();
+      scheduleDeferredSecondaryUiSync('calSearch', () => {
+        if (currentCalendarViewMode === 'week') renderCalendarWeekView();
+        else renderPureCalendarTable();
+      }, 150);
     });
   }
 
@@ -6061,8 +6262,9 @@ function setupEventListeners() {
   const dailySearchInput = document.getElementById('dailySearchScheduleInput');
   if (dailySearchInput) {
     dailySearchInput.addEventListener('input', (e) => {
+      if (isImeComposingEvent(e)) return;
       currentDailySearchQuery = e.target.value.trim();
-      renderDailyFocusScheduleTable();
+      scheduleDeferredSecondaryUiSync('dailySearch', () => renderDailyFocusScheduleTable(), 150);
     });
   }
 
@@ -6211,6 +6413,8 @@ function setupEventListeners() {
     inp.select();
 
     let finished = false;
+    let isComposingInline = false;
+    let lastCompositionEndTs = 0;
     const finish = (commit) => {
       if (finished) return;
       finished = true;
@@ -6221,9 +6425,17 @@ function setupEventListeners() {
       }
     };
 
+    inp.addEventListener('compositionstart', () => { isComposingInline = true; });
+    inp.addEventListener('compositionend', () => {
+      isComposingInline = false;
+      lastCompositionEndTs = Date.now();
+    });
     inp.addEventListener('click', (ev) => ev.stopPropagation());
     inp.addEventListener('keydown', (ev) => {
+      if (isComposingInline || isImeComposingEvent(ev)) return;
       if (ev.key === 'Enter') {
+        // 防護 macOS Safari 在中文注音確認選字後數毫秒內補發 Enter 的競態
+        if (Date.now() - lastCompositionEndTs < 40) return;
         ev.preventDefault();
         ev.stopPropagation();
         finish(true);
@@ -6251,10 +6463,41 @@ function setupEventListeners() {
   });
 
   document.addEventListener('keydown', (e) => {
+    if (isImeComposingEvent(e)) return;
     if (e.key === 'Enter' && e.target.classList && e.target.classList.contains('inline-editable')) {
       e.preventDefault();
       activateInlineRename(e.target);
     }
+  });
+
+  // 全域輸入完成防護：組字結束立即排程防抖存檔；離開輸入框時立即寫入並套用任何延後中的遠端畫面更新
+  document.addEventListener('compositionend', (e) => {
+    const target = e.target;
+    if (!target) return;
+    if (target.id === 'searchScheduleInput') {
+      currentSearchQuery = target.value.trim();
+      scheduleDeferredSecondaryUiSync('calSearch', () => {
+        if (currentCalendarViewMode === 'week') renderCalendarWeekView();
+        else renderPureCalendarTable();
+      }, 120);
+    } else if (target.id === 'dailySearchScheduleInput') {
+      currentDailySearchQuery = target.value.trim();
+      scheduleDeferredSecondaryUiSync('dailySearch', () => renderDailyFocusScheduleTable(), 120);
+    } else if (target.id === 'studyNotesSearchInput') {
+      currentNoteSearchQuery = target.value;
+      scheduleDeferredSecondaryUiSync('notesSearch', () => renderStudyNotesSection(), 120);
+    } else if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') {
+      saveStateDebounced();
+    }
+  });
+
+  document.addEventListener('focusout', () => {
+    setTimeout(() => {
+      if (!isUserEditingText()) {
+        flushPendingSaveState();
+        applyPendingRemoteRenderIfIdle();
+      }
+    }, 0);
   });
 
   // 10C. 第 1 頁：首頁（#tabHome）互動處理
@@ -6522,7 +6765,8 @@ function setupEventListeners() {
         day[slotKey].task = target.value;
         day[slotKey].updatedAt = nowTs;
         appState.updatedAt = nowTs;
-        saveState();
+        if (isImeComposingEvent(e)) return;
+        saveStateDebounced();
         if (currentRoomId && !isReceivingRemoteUpdate) {
           broadcastRoomDeltaDebounced({ kind: 'task', day: dayKey, slot: slotKey, val: target.value, updatedAt: nowTs });
         }
@@ -6530,11 +6774,11 @@ function setupEventListeners() {
     });
   }
 
-  /** Sync calendar memo UI elements without stealing focus from the active input. */
+  /** Sync calendar memo UI elements without stealing focus or rebuilding hidden calendar DOM on every keystroke. */
   function syncCalendarMemoUi(day, sourceInput) {
     if (!day) return;
     const dailyInp = document.getElementById('dailyCalendarInput');
-    if (dailyInp && sourceInput !== dailyInp && document.activeElement !== dailyInp && String(currentActiveDayCountdown) === String(day.dayCountdown)) {
+    if (dailyInp && sourceInput !== dailyInp && document.activeElement !== dailyInp && String(calendarEditorDayKey) === String(day.dayCountdown)) {
       dailyInp.value = day.calendar || '';
     }
     const homeDay = getHomeActiveDay();
@@ -6542,19 +6786,30 @@ function setupEventListeners() {
     if (homeInp && sourceInput !== homeInp && document.activeElement !== homeInp && homeDay && String(homeDay.dayCountdown) === String(day.dayCountdown)) {
       homeInp.value = day.calendar || '';
     }
-    renderHomeUpcomingList();
-    renderPureCalendarTable();
-    renderDailyFocusScheduleTable();
+    scheduleDeferredSecondaryUiSync('calendarMemoUi', () => {
+      if (currentActiveTab === 'home') {
+        renderHomeUpcomingList();
+      } else if (currentActiveTab === 'calendar-schedule' && currentCalendarViewMode === 'month') {
+        const dayModal = document.getElementById('notionDayModal');
+        const modalOpen = dayModal && !dayModal.classList.contains('hidden');
+        if (!modalOpen && !isElementContainingActiveFocus('notionCalendarGrid')) {
+          renderPureCalendarTable();
+        }
+      } else if (currentActiveTab === 'daily-plan' && !isElementContainingActiveFocus('dailyFocusTableBody')) {
+        renderDailyFocusScheduleTable();
+      }
+    }, 260);
   }
 
   /** Persist, sync UI, and broadcast a local memo edit or deletion with a fresh timestamp. */
-  function updateCalendarMemoForDay(day, rawVal, sourceInput = null) {
+  function updateCalendarMemoForDay(day, rawVal, sourceInput = null, isComposing = false) {
     if (!day) return;
     const nowTs = Date.now();
     day.calendar = rawVal;
     day.calendarUpdatedAt = nowTs;
     appState.updatedAt = nowTs;
-    saveState();
+    if (isComposing) return;
+    saveStateDebounced();
     syncCalendarMemoUi(day, sourceInput);
     if (currentRoomId && !isReceivingRemoteUpdate) {
       broadcastRoomDeltaDebounced({ kind: 'calendar', day: day.dayCountdown, val: day.calendar, updatedAt: nowTs });
@@ -6564,7 +6819,7 @@ function setupEventListeners() {
   const homeCalendarMemoInput = document.getElementById('homeCalendarMemoInput');
   if (homeCalendarMemoInput) {
     homeCalendarMemoInput.addEventListener('input', (e) => {
-      updateCalendarMemoForDay(getHomeActiveDay(), e.target.value, e.target);
+      updateCalendarMemoForDay(getHomeActiveDay(), e.target.value, e.target, isImeComposingEvent(e));
     });
   }
 
@@ -6615,6 +6870,7 @@ function setupEventListeners() {
   }
   if (quickAddTaskInput) {
     quickAddTaskInput.addEventListener('keydown', (e) => {
+      if (isImeComposingEvent(e)) return;
       if (e.key === 'Enter') {
         e.preventDefault();
         triggerQuickAddFromUi();
@@ -6816,14 +7072,15 @@ function setupEventListeners() {
           t.task = target.value;
           t.updatedAt = nowTs;
           appState.updatedAt = nowTs;
-          saveState();
+          if (isImeComposingEvent(e)) return;
+          saveStateDebounced();
         }
       }
     } else if (target.classList && target.classList.contains('week-memo-input')) {
       const dayKey = target.dataset.weekMemoDay;
       const day = findDayByKey(dayKey);
       if (day) {
-        updateCalendarMemoForDay(day, target.value, target);
+        updateCalendarMemoForDay(day, target.value, target, isImeComposingEvent(e));
       }
     }
   });
@@ -7036,9 +7293,11 @@ function setupEventListeners() {
           day[slotKey].task = inp.value;
           day[slotKey].updatedAt = nowTs;
           appState.updatedAt = nowTs;
-          saveState();
-          refreshSlotDom(day, slotKey);
-          renderPureCalendarTable();
+          if (isImeComposingEvent(e)) return;
+          saveStateDebounced();
+          if (isClassicTimerLayout()) {
+            scheduleDeferredSecondaryUiSync(`slotDom-${dayKey}-${slotKey}`, () => refreshSlotDom(day, slotKey), 240);
+          }
           if (currentRoomId && !isReceivingRemoteUpdate) {
             broadcastRoomDeltaDebounced({ kind: 'task', day: dayKey, slot: slotKey, val: inp.value, updatedAt: nowTs });
           }
@@ -7105,7 +7364,7 @@ function setupEventListeners() {
   }
   if (dailyCalendarInput) {
     dailyCalendarInput.addEventListener('input', (e) => {
-      updateCalendarMemoForDay(getCalendarEditorDay(), e.target.value, e.target);
+      updateCalendarMemoForDay(getCalendarEditorDay(), e.target.value, e.target, isImeComposingEvent(e));
     });
   }
 
@@ -7209,10 +7468,16 @@ function setupEventListeners() {
         day[slotKey].task = target.value;
         day[slotKey].updatedAt = nowTs;
         appState.updatedAt = nowTs;
-        saveState();
-        refreshSlotDom(day, slotKey);
-        renderPureCalendarTable();
-        renderHomeView();
+        if (isImeComposingEvent(e)) return;
+        saveStateDebounced();
+        // 就地同步已渲染的月曆／首頁對應輸入框，不整頁重繪打斷輸入節奏
+        const calInput = document.querySelector(`.cal-slot-input[data-day="${CSS.escape(String(dayKey))}"][data-slot="${CSS.escape(String(slotKey))}"]`);
+        if (calInput && document.activeElement !== calInput) calInput.value = target.value;
+        const homeInput = document.querySelector(`.home-slot-task[data-day="${CSS.escape(String(dayKey))}"][data-slot="${CSS.escape(String(slotKey))}"]`);
+        if (homeInput && document.activeElement !== homeInput) homeInput.value = target.value;
+        if (isClassicTimerLayout()) {
+          scheduleDeferredSecondaryUiSync(`slotDom-${dayKey}-${slotKey}`, () => refreshSlotDom(day, slotKey), 240);
+        }
         broadcastRoomDeltaDebounced({ kind: 'task', day: dayKey, slot: slotKey, val: target.value, updatedAt: nowTs });
       }
     });
@@ -7447,6 +7712,7 @@ function setupEventListeners() {
   }
   if (notionLinkUrlInput) {
     notionLinkUrlInput.addEventListener('keydown', (e) => {
+      if (isImeComposingEvent(e)) return;
       if (e.key === 'Enter') {
         e.preventDefault();
         saveNotionLinkTarget(notionLinkUrlInput.value);
@@ -7515,6 +7781,7 @@ function setupEventListeners() {
   }
   if (milestoneTitleInput) {
     milestoneTitleInput.addEventListener('keydown', (e) => {
+      if (isImeComposingEvent(e)) return;
       if (e.key === 'Enter') {
         e.preventDefault();
         handleCreateMilestone();
@@ -7626,12 +7893,14 @@ function setupEventListeners() {
           ms.title = titleInp.value;
           ms.updatedAt = nowTs;
           appState.updatedAt = nowTs;
-          saveState();
+          if (isImeComposingEvent(e)) return;
+          saveStateDebounced();
         }
       }
     });
 
     milestonesGrid.addEventListener('keydown', (e) => {
+      if (isImeComposingEvent(e)) return;
       if (e.key === 'Enter' && e.target.classList && e.target.classList.contains('milestone-subadd-inp')) {
         e.preventDefault();
         const msId = e.target.dataset.subaddInputMs;
@@ -7670,8 +7939,9 @@ function setupEventListeners() {
   const studyNotesSearchInput = document.getElementById('studyNotesSearchInput');
   if (studyNotesSearchInput) {
     studyNotesSearchInput.addEventListener('input', (e) => {
+      if (isImeComposingEvent(e)) return;
       currentNoteSearchQuery = e.target.value;
-      renderStudyNotesSection();
+      scheduleDeferredSecondaryUiSync('notesSearch', () => renderStudyNotesSection(), 150);
     });
   }
 
@@ -7778,6 +8048,7 @@ function setupEventListeners() {
     });
 
     studyNotesGrid.addEventListener('keydown', (e) => {
+      if (isImeComposingEvent(e)) return;
       if ((e.key === 'Enter' || e.key === ' ') && e.target.dataset && e.target.dataset.openNoteModal) {
         e.preventDefault();
         openNotionNoteModal(e.target.dataset.openNoteModal);
@@ -7842,7 +8113,7 @@ function setupEventListeners() {
       showToast('已刪除此則備忘錄');
     });
   }
-  const updateModalNoteField = (updater) => {
+  const updateModalNoteField = (updater, immediate = false) => {
     const note = (appState.studyNotes || []).find(n => n && n.id === currentEditingNoteModalId && !n.deleted);
     if (!note) return;
     const nowTs = Date.now();
@@ -7850,11 +8121,12 @@ function setupEventListeners() {
     note.updatedAt = nowTs;
     appState.updatedAt = nowTs;
     syncNotionNoteModalButtons(note);
-    saveState();
+    if (immediate) saveState();
+    else saveStateDebounced();
   };
   if (noteModalTitleInput) {
     noteModalTitleInput.addEventListener('input', (e) => {
-      updateModalNoteField(n => { n.title = e.target.value; });
+      updateModalNoteField(n => { n.title = e.target.value; }, false);
       const headingEl = document.getElementById('noteModalHeading');
       if (headingEl) headingEl.textContent = e.target.value || '筆記詳情頁';
     });
@@ -7863,17 +8135,17 @@ function setupEventListeners() {
     noteModalNotionUrlInput.addEventListener('input', (e) => {
       const raw = e.target.value.trim();
       const safe = raw ? resolveSafeNotionUrl(raw) : '';
-      updateModalNoteField(n => { n.notionUrl = safe || raw; });
+      updateModalNoteField(n => { n.notionUrl = safe || raw; }, false);
     });
   }
   if (noteModalLinkedDaySelect) {
     noteModalLinkedDaySelect.addEventListener('change', (e) => {
-      updateModalNoteField(n => { n.linkedDay = e.target.value; });
+      updateModalNoteField(n => { n.linkedDay = e.target.value; }, true);
     });
   }
   if (noteModalBodyTextarea) {
     noteModalBodyTextarea.addEventListener('input', (e) => {
-      updateModalNoteField(n => { n.content = e.target.value; });
+      updateModalNoteField(n => { n.content = e.target.value; }, false);
     });
   }
 }
@@ -8743,6 +9015,8 @@ function connectToSharedRoom(roomId, nickname = '我', isInitial = false) {
 let lastJoinResponseTs = 0;
 let lastJoinToastTs = 0;
 let lastKnownJoinSender = '';
+let lastAppliedRemoteFullTs = 0;
+let lastBackgroundPollTs = 0;
 
 /**
  * 處理房間內收到的即時更新訊息
@@ -8783,24 +9057,39 @@ function handleRoomIncomingMessage(msg, isHistoryReplay = false) {
   }
 
   if (msg.type === 'FULL' && msg.compact) {
+    const msgTs = Number(msg.ts) || 0;
+    // 防重複重繪：若此歷史快照為自己剛剛送出的版本，或時間戳不新於已套用的快照，直接略過
+    if (isHistoryReplay) {
+      if (msg.senderId === myClientId && lastFullBroadcastTs > 0 && msgTs <= lastFullBroadcastTs) {
+        return;
+      }
+      if (msgTs > 0 && msgTs <= lastAppliedRemoteFullTs) {
+        return;
+      }
+    }
+
     const remote = unpackCompactState(msg.compact);
     if (!remote) return;
+    if (msgTs > lastAppliedRemoteFullTs) {
+      lastAppliedRemoteFullTs = msgTs;
+    }
 
     isReceivingRemoteUpdate = true;
     mergeRemoteState(remote);
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(appState)); } catch (e) {}
 
-    renderEditableMetadataDom();
-    renderPhasesConfig();
-    renderMainScheduleTable();
-    renderFullDashboard();
-    renderQuickTimerView();
-    renderDailyPlanView();
-    renderHomeView();
-    renderMemoGoalsView();
-    applyHomeCover();
-    updateActiveTimerBanner();
-    syncScreenWakeLock();
+    // 關鍵保護：使用者正在輸入文字時絕不以 innerHTML 整頁重繪搶焦點，改於離開輸入框後自動補繪
+    if (isUserEditingText()) {
+      pendingRemoteRender = true;
+    } else {
+      renderActiveVisibleViewOnly();
+      if (isClassicTimerLayout()) {
+        renderPhasesConfig();
+        renderFullDashboard();
+      }
+      applyHomeCover();
+      syncScreenWakeLock();
+    }
 
     isReceivingRemoteUpdate = false;
     updateSaveStatusDisplay();
@@ -9548,7 +9837,9 @@ function showToast(message) {
 /**
  * 當裝置從鎖屏、其他 App、或重新開啟瀏覽器回到畫面時，立即對齊真實時間並同步跨裝置狀態
  */
-function handleAppWakeOrFocus() {
+let lastWakeSyncTs = 0;
+function handleAppWakeOrFocus(forceSync = false) {
+  const now = Date.now();
   checkAndAutoFinalizeOvernightSlots();
   const active = findActiveTimerSlot();
   if (active) {
@@ -9562,19 +9853,25 @@ function handleAppWakeOrFocus() {
     if (clockEl) clockEl.textContent = formatMsToClock(liveMs);
     updateSingleDayRowSummaryDom(active.day);
   }
-  renderQuickTimerView();
-  renderDailyPlanView();
-  renderHomeView();
-  renderPureCalendarTable();
-  updateActiveTimerBanner(active);
-  renderAllStatistics();
-  syncScreenWakeLock();
+
+  // 防護：切回視窗或正在打字時絕不暴力重繪摧毀輸入焦點，且節流避免頻繁切換視窗造成卡頓
+  if (isUserEditingText()) {
+    pendingRemoteRender = true;
+  } else if (forceSync || active || (now - lastWakeSyncTs > 4000)) {
+    lastWakeSyncTs = now;
+    renderActiveVisibleViewOnly();
+    if (isClassicTimerLayout()) {
+      renderAllStatistics();
+    }
+    syncScreenWakeLock();
+  }
 
   if (currentRoomId) {
     const topic = `sakura_room_${encodeURIComponent(currentRoomId)}`;
     if (!roomWs || roomWs.readyState === WebSocket.CLOSED || roomWs.readyState === WebSocket.CLOSING) {
       connectToSharedRoom(currentRoomId, myNickname, true);
-    } else {
+    } else if (forceSync || (!isUserEditingText() && now - lastBackgroundPollTs > 25000)) {
+      lastBackgroundPollTs = now;
       pollLatestRoomSnapshot(topic);
     }
   }
@@ -9659,7 +9956,7 @@ if (typeof document !== 'undefined') {
   // 註冊 PWA Service Worker (支援離線秒開與快取)
   if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('sw.js?v=20261117_v20').then((reg) => {
+      navigator.serviceWorker.register('sw.js?v=20261117_v21').then((reg) => {
         console.log('PWA ServiceWorker registered:', reg.scope);
       }).catch((err) => {
         console.warn('PWA registration warning:', err);
@@ -9675,59 +9972,64 @@ if (typeof document !== 'undefined') {
     if (pwaBtn) pwaBtn.classList.remove('hidden');
   });
 
-  // 1. 螢幕關閉、切換其他 App、或滑掉瀏覽器瞬間：強制把最新計時狀態寫入本機快取
+  // 1. 螢幕關閉、切換其他 App、或滑掉瀏覽器瞬間：強制把待寫入資料與最新狀態刷進本機快取
   document.addEventListener('visibilitychange', () => {
+    if (typeof syncSakuraPetalsLoop === 'function') syncSakuraPetalsLoop();
     if (document.visibilityState === 'hidden') {
+      flushPendingSaveState();
       try { localStorage.setItem(STORAGE_KEY, JSON.stringify(appState)); } catch (e) {}
     } else if (document.visibilityState === 'visible') {
-      handleAppWakeOrFocus();
+      handleAppWakeOrFocus(true);
     }
   });
 
   window.addEventListener('pagehide', () => {
+    flushPendingSaveState();
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(appState)); } catch (e) {}
   });
 
   window.addEventListener('pageshow', () => {
-    handleAppWakeOrFocus();
+    handleAppWakeOrFocus(false);
   });
 
   window.addEventListener('focus', () => {
     if (document.visibilityState === 'visible') {
-      handleAppWakeOrFocus();
+      handleAppWakeOrFocus(false);
     }
   });
 
   window.addEventListener('online', () => {
-    handleAppWakeOrFocus();
+    handleAppWakeOrFocus(true);
   });
 
-  // 2. 定期背景輪詢保活（每 8 秒檢查一次房間快取與 WebSocket 狀態，確保跨裝置秒級穩定聯通）
+  // 2. 定期背景保活（WebSocket 斷線立即重連；連線健康時僅於非打字狀態每 30 秒輕量備援巡檢）
   setInterval(() => {
     if (document.visibilityState === 'visible' && currentRoomId) {
       if (!roomWs || roomWs.readyState === WebSocket.CLOSED || roomWs.readyState === WebSocket.CLOSING) {
         connectToSharedRoom(currentRoomId, myNickname, true);
-      } else {
+      } else if (!isUserEditingText() && Date.now() - lastBackgroundPollTs >= 30000) {
+        lastBackgroundPollTs = Date.now();
         pollLatestRoomSnapshot(`sakura_room_${encodeURIComponent(currentRoomId)}`);
       }
     }
   }, 8000);
 
-  // 3. 多分頁同步：同瀏覽器其他分頁修改資料時立即同步
+  // 3. 多分頁同步：同瀏覽器其他分頁修改資料時立即同步（打字中則延後至離開輸入框再刷新畫面）
   window.addEventListener('storage', (e) => {
     if (e.key !== STORAGE_KEY || !e.newValue) return;
     try {
       const synced = normalizeState(JSON.parse(e.newValue));
       if (!synced) return;
       mergeRemoteState(synced);
-      renderPhasesConfig();
-      renderMainScheduleTable();
-      renderFullDashboard();
-      renderHomeView();
-      renderMemoGoalsView();
-      renderQuickTimerView();
-      renderDailyPlanView();
-      updateActiveTimerBanner();
+      if (isUserEditingText()) {
+        pendingRemoteRender = true;
+      } else {
+        renderActiveVisibleViewOnly();
+        if (isClassicTimerLayout()) {
+          renderPhasesConfig();
+          renderFullDashboard();
+        }
+      }
     } catch (err) {
       console.error('Cross-tab sync failed:', err);
     }
