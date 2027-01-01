@@ -621,7 +621,8 @@ body {
 .btn-primary-solid:disabled {
   background-color: var(--surface);
   border-color: var(--border);
-  color: var(--muted);
+  color: var(--color-ink-2);
+  opacity: 0.65;
   cursor: not-allowed;
 }
 
@@ -658,7 +659,8 @@ body {
 .btn-secondary-hairline:disabled {
   background-color: var(--surface);
   border-color: var(--border);
-  color: var(--muted);
+  color: var(--color-ink-2);
+  opacity: 0.65;
   cursor: not-allowed;
 }
 
@@ -1415,6 +1417,8 @@ body {
 .calendar-view-frame {
   display: flex;
   flex-direction: column;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
 }
 
 .calendar-weekdays-row {
@@ -1956,6 +1960,10 @@ body {
 /* ==========================================================================
    Modals (Notion Day Sheet, Settings, Room Sync) - Hairline Sheets
    ========================================================================== */
+body.modal-open {
+  overflow: hidden;
+}
+
 .modal-backdrop {
   position: fixed;
   inset: 0;
@@ -2326,6 +2334,9 @@ body {
 
 .toast,
 .toast-item {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-sm);
   background-color: var(--text);
   color: var(--bg);
   font-size: var(--text-xs);
@@ -2333,6 +2344,55 @@ body {
   border-radius: var(--radius-sm);
   box-shadow: var(--popover-shadow);
   pointer-events: auto;
+}
+
+.toast-action-btn {
+  appearance: none;
+  border: 1px solid color-mix(in srgb, var(--bg) 40%, transparent);
+  background: transparent;
+  color: var(--bg);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  padding: var(--space-3xs) var(--space-xs);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.toast-action-btn:hover {
+  background-color: color-mix(in srgb, var(--bg) 16%, transparent);
+}
+
+.rollover-target-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2xs);
+  flex-wrap: wrap;
+}
+
+.rollover-target-pill {
+  appearance: none;
+  font-size: var(--text-xs);
+  padding: var(--space-3xs) var(--space-xs);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background-color: var(--bg);
+  color: var(--color-ink-2);
+  cursor: pointer;
+  min-height: 28px;
+}
+
+.rollover-target-pill.active {
+  border-color: var(--text);
+  background-color: var(--text);
+  color: var(--bg);
+  font-weight: 500;
+}
+
+.rollover-custom-date-inp {
+  min-height: 28px;
+  padding: var(--space-3xs) var(--space-xs);
+  font-size: var(--text-xs);
 }
 
 /* Shared Tactile Active State */
@@ -3656,6 +3716,11 @@ button:active:not(:disabled),
 }
 
 @media (max-width: 48rem) {
+  .calendar-weekdays-row,
+  .calendar-grid-container {
+    min-width: 680px;
+  }
+
   .topbar {
     height: auto;
     min-height: var(--nav-height);
@@ -3725,6 +3790,22 @@ button:active:not(:disabled),
 
   .nav-tab {
     font-size: var(--text-xs);
+    min-height: 44px;
+  }
+
+  .btn-primary-solid,
+  .quiet-outline-btn,
+  .stepper-btn {
+    min-height: 40px;
+  }
+
+  input[type="text"]:not(.cal-slot-input),
+  input[type="search"],
+  input[type="url"],
+  input[type="date"],
+  select,
+  textarea {
+    font-size: 16px;
   }
 
   .home-kpi-strip,

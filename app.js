@@ -2610,6 +2610,9 @@ let isCalendarDayEditorOpen = false;
 let currentCalendarViewMode = 'month';       // 'month' | 'week'
 let currentCalendarSubjectFilter = '';       // '' (全部) 或考科名稱
 let currentCalendarWeekStartIso = '';        // 週視圖起始週一 ISO 日期
+let currentRolloverTargetMode = 'today';     // 'today' | 'tomorrow' | 'day-after' | 'custom'
+let currentRolloverCustomIso = '';           // 自訂順延目標日期 (YYYY-MM-DD)
+let lastFocusedBeforeModal = null;           // 開啟彈窗前的焦點元素（關閉時無障礙還原焦點）
 let currentMilestoneSubjectFilter = '';      // '' (全部) 或考科名稱
 let currentMilestoneStageFilter = '';        // '' (全部階段) | 'pre35' | 'post35'
 let openSubAddMilestoneId = null;            // 展開子項目輸入列之里程碑 ID
@@ -2804,14 +2807,42 @@ function highlightSelectedCalendarDayCell(dayKey) {
   }
 }
 
+function syncModalBodyScrollLock() {
+  if (typeof document === 'undefined' || !document.body) return;
+  const modalIds = ['notionDayModal', 'notionNoteModal', 'settingsModal', 'roomSyncModal'];
+  const anyOpen = modalIds.some(id => {
+    const el = document.getElementById(id);
+    return el && !el.classList.contains('hidden');
+  });
+  document.body.classList.toggle('modal-open', anyOpen);
+}
+
+function captureModalOpenerFocus() {
+  if (typeof document === 'undefined') return;
+  const active = document.activeElement;
+  if (active && active !== document.body && active !== document.documentElement) {
+    lastFocusedBeforeModal = active;
+  }
+}
+
+function restoreModalOpenerFocus() {
+  const prev = lastFocusedBeforeModal;
+  lastFocusedBeforeModal = null;
+  if (prev && typeof prev.focus === 'function') {
+    try { prev.focus(); } catch (e) {}
+  }
+}
+
 function openCalendarDayEditor(dayKey) {
   flushPendingSaveState();
+  captureModalOpenerFocus();
   calendarEditorDayKey = dayKey;
   highlightSelectedCalendarDayCell(dayKey);
   renderDailyPlanView(dayKey);
   const modal = document.getElementById('notionDayModal');
   if (modal) {
     modal.classList.remove('hidden');
+    syncModalBodyScrollLock();
     const memo = document.getElementById('dailyCalendarInput');
     if (memo) setTimeout(() => memo.focus(), 60);
   }
@@ -2823,6 +2854,8 @@ function closeCalendarDayEditor() {
   if (modal) {
     modal.classList.add('hidden');
   }
+  syncModalBodyScrollLock();
+  restoreModalOpenerFocus();
   if (currentActiveTab === 'calendar-schedule') {
     if (currentCalendarViewMode === 'week') {
       renderCalendarWeekView();
@@ -3023,9 +3056,14 @@ function renderHomeView() {
   const isNumericCountdown = typeof day.dayCountdown === 'number';
   if (selectedLabelEl) {
     if (isNumericCountdown) {
-      const pIdx = getPhaseIndexForDay(day.dayCountdown);
-      const pName = pIdx >= 0 ? appState.phases[pIdx].name : '衝刺階段';
-      selectedLabelEl.textContent = `Day ${day.dayCountdown} · ${pName}`;
+      if (!isClassicTimerLayout()) {
+        const stageShort = day.dayCountdown <= 35 ? '35天以後' : '35天以前';
+        selectedLabelEl.textContent = `Day ${day.dayCountdown} · ${stageShort}`;
+      } else {
+        const pIdx = getPhaseIndexForDay(day.dayCountdown);
+        const pName = pIdx >= 0 ? appState.phases[pIdx].name : '衝刺階段';
+        selectedLabelEl.textContent = `Day ${day.dayCountdown} · ${pName}`;
+      }
     } else {
       selectedLabelEl.textContent = `${day.dateDisplay} 暖身行程`;
     }
@@ -4114,6 +4152,35 @@ function getOverdueIncompleteItems(filterSubj = '') {
   return items;
 }
 
+function getOffsetIsoDate(baseIso, offsetDays = 0) {
+  const safeBase = (typeof baseIso === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(baseIso.trim()))
+    ? baseIso.trim()
+    : getTodayIsoString();
+  const [y, m, d] = safeBase.split('-').map(Number);
+  const dt = new Date(y, m - 1, d + Number(offsetDays || 0));
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+}
+
+function resolveRolloverTargetIso(mode = currentRolloverTargetMode, customIso = currentRolloverCustomIso) {
+  const todayIso = getTodayIsoString();
+  if (mode === 'tomorrow') return getOffsetIsoDate(todayIso, 1);
+  if (mode === 'day-after') return getOffsetIsoDate(todayIso, 2);
+  if (mode === 'custom' && typeof customIso === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(customIso.trim())) {
+    return customIso.trim();
+  }
+  return todayIso;
+}
+
+function getRolloverTargetShortLabel(mode = currentRolloverTargetMode, customIso = currentRolloverCustomIso) {
+  if (mode === 'tomorrow') return '明天';
+  if (mode === 'day-after') return '後天';
+  if (mode === 'custom' && typeof customIso === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(customIso.trim())) {
+    const parts = customIso.trim().split('-').map(Number);
+    return `${parts[1]}月${parts[2]}日`;
+  }
+  return '今日';
+}
+
 function renderOverdueRolloverBanner() {
   const bannerEl = document.getElementById('calOverdueRolloverBanner');
   if (!bannerEl) return;
@@ -4125,6 +4192,11 @@ function renderOverdueRolloverBanner() {
   }
 
   bannerEl.classList.remove('hidden');
+  const todayIso = getTodayIsoString();
+  if (!currentRolloverCustomIso) {
+    currentRolloverCustomIso = getOffsetIsoDate(todayIso, 3);
+  }
+  const targetLabel = getRolloverTargetShortLabel(currentRolloverTargetMode, currentRolloverCustomIso);
   const previewItems = overdueItems.slice(-6).reverse();
   const chipsHtml = previewItems.map(item => {
     const swatch = getSubjectSwatchKey(item.subject);
@@ -4134,29 +4206,41 @@ function renderOverdueRolloverBanner() {
     return `
       <div class="rollover-item-chip" data-swatch="${escapeHtml(swatch)}">
         <span>${escapeHtml(item.dateDisplay)} ${escapeHtml(item.slotLabel)} · <strong>${escapeHtml(item.subject)}</strong> ${escapeHtml(item.task)}</span>
-        <button type="button" class="rollover-action-btn" ${btnAttrs}>順延至今日</button>
+        <button type="button" class="rollover-action-btn" ${btnAttrs}>順延至${escapeHtml(targetLabel)}</button>
       </div>
     `;
   }).join('');
 
   bannerEl.innerHTML = `
     <div class="rollover-banner-head">
-      <span>貼心進度提醒：偵測到 <strong>${overdueItems.length}</strong> 項過期未完成排程，可單筆或批次順延至今日（若今日時段已滿將自動放入今日額外待辦，絕不覆蓋既有排程）</span>
-      <button type="button" id="calRolloverAllBtn" class="quiet-outline-btn" data-rollover-all="1">全部順延至今日 (${overdueItems.length})</button>
+      <span>貼心進度提醒：偵測到 <strong>${overdueItems.length}</strong> 項過期未完成排程（若目標日時段已滿將自動放入額外待辦，絕不覆蓋既有排程）</span>
+      <div class="rollover-target-bar" role="group" aria-label="選擇順延目標日期">
+        <button type="button" class="rollover-target-pill ${currentRolloverTargetMode === 'today' ? 'active' : ''}" data-rollover-mode="today">今日</button>
+        <button type="button" class="rollover-target-pill ${currentRolloverTargetMode === 'tomorrow' ? 'active' : ''}" data-rollover-mode="tomorrow">明天</button>
+        <button type="button" class="rollover-target-pill ${currentRolloverTargetMode === 'day-after' ? 'active' : ''}" data-rollover-mode="day-after">後天</button>
+        <button type="button" class="rollover-target-pill ${currentRolloverTargetMode === 'custom' ? 'active' : ''}" data-rollover-mode="custom">自訂日期</button>
+        <input type="date" id="rolloverCustomDateInput" class="input-hairline mono-tabular rollover-custom-date-inp ${currentRolloverTargetMode === 'custom' ? '' : 'hidden'}" value="${escapeHtml(currentRolloverCustomIso)}" aria-label="自訂順延日期" />
+        <button type="button" id="calRolloverAllBtn" class="quiet-outline-btn" data-rollover-all="1">全部順延至${escapeHtml(targetLabel)} (${overdueItems.length})</button>
+      </div>
     </div>
     <div class="rollover-items-list">${chipsHtml}</div>
   `;
 }
 
 /**
- * 安全將過期未完成之時段或額外任務順延至今日：
- * - 若今日對應時段完全空白，放入今日對應時段；否則尋找今日其他空時段，若皆有排程則放入 todayDay.extraTasks
+ * 安全將過期未完成之時段或額外任務順延至指定日期（今日／明天／後天／自訂日期）：
+ * - 若目標日對應時段完全空白，放入目標日對應時段；否則尋找目標日其他空時段，若皆有排程則放入 targetDay.extraTasks
  * - 原過期時段保留曾計時過的歷史秒數與科目，清空未完成任務文字並標記 rolledOverTo 防止重複出現
  */
-function rolloverTaskToToday(sourceDayKey, slotKey = '', extraTaskId = '', silentToast = false) {
+function rolloverTaskToTargetDate(sourceDayKey, targetDateOrKey, slotKey = '', extraTaskId = '', silentToast = false) {
   const sourceDay = findDayByKey(sourceDayKey);
-  const todayDay = findDayByKey(getTodayDayCountdown()) || findDayByKey(getTodayIsoString());
-  if (!sourceDay || !todayDay || sourceDay.isoDate === todayDay.isoDate) return false;
+  const targetDay = findDayByKey(targetDateOrKey);
+  if (!sourceDay || !targetDay || sourceDay.isoDate === targetDay.isoDate) {
+    if (!silentToast && sourceDay && targetDay && sourceDay.isoDate === targetDay.isoDate) {
+      showToast('目標日期與原排程日期相同，請選擇其他日期');
+    }
+    return false;
+  }
 
   const nowTs = Date.now();
   let subj = '其他';
@@ -4179,21 +4263,21 @@ function rolloverTaskToToday(sourceDayKey, slotKey = '', extraTaskId = '', silen
     if (!hadHistoryTime) {
       srcSlot.subject = '';
     }
-    srcSlot.rolledOverTo = todayDay.isoDate;
+    srcSlot.rolledOverTo = targetDay.isoDate;
     srcSlot.updatedAt = nowTs;
   } else {
     return false;
   }
 
-  // 檢查今日對應時段或空時段是否完全空白（不覆蓋今日已有科目或任務的時段）
+  // 檢查目標日對應時段或空時段是否完全空白（不覆蓋目標日已有科目或任務的時段）
   const isSlotCompletelyEmpty = (s) => Boolean(s && !s.subject && !s.task && !s.completed && getSlotEffectiveMinutes(s) === 0 && s.timerStatus === 'idle');
   let placedSlotKey = '';
 
-  if (preferredSlot && todayDay[preferredSlot] && isSlotCompletelyEmpty(todayDay[preferredSlot])) {
+  if (preferredSlot && targetDay[preferredSlot] && isSlotCompletelyEmpty(targetDay[preferredSlot])) {
     placedSlotKey = preferredSlot;
   } else {
     for (const { key } of SLOT_KEYS) {
-      if (isSlotCompletelyEmpty(todayDay[key])) {
+      if (isSlotCompletelyEmpty(targetDay[key])) {
         placedSlotKey = key;
         break;
       }
@@ -4201,14 +4285,14 @@ function rolloverTaskToToday(sourceDayKey, slotKey = '', extraTaskId = '', silen
   }
 
   if (placedSlotKey) {
-    todayDay[placedSlotKey].subject = subj;
-    todayDay[placedSlotKey].task = taskText;
-    todayDay[placedSlotKey].completed = false;
-    todayDay[placedSlotKey].rolledOverTo = '';
-    todayDay[placedSlotKey].updatedAt = nowTs;
+    targetDay[placedSlotKey].subject = subj;
+    targetDay[placedSlotKey].task = taskText;
+    targetDay[placedSlotKey].completed = false;
+    targetDay[placedSlotKey].rolledOverTo = '';
+    targetDay[placedSlotKey].updatedAt = nowTs;
   } else {
-    if (!Array.isArray(todayDay.extraTasks)) todayDay.extraTasks = [];
-    todayDay.extraTasks.push({
+    if (!Array.isArray(targetDay.extraTasks)) targetDay.extraTasks = [];
+    targetDay.extraTasks.push({
       id: `et_roll_${nowTs}_${Math.random().toString(36).slice(2, 7)}`,
       subject: subj,
       task: taskText,
@@ -4226,32 +4310,49 @@ function rolloverTaskToToday(sourceDayKey, slotKey = '', extraTaskId = '', silen
   if (!silentToast) {
     renderHomeView();
     renderMainScheduleTable();
-    renderQuickTimerView();
-    renderAllStatistics();
-    const destDesc = placedSlotKey ? `今日${getSlotLabel(placedSlotKey)}時段` : '今日額外待辦清單';
+    if (isClassicTimerLayout()) {
+      renderQuickTimerView();
+      renderAllStatistics();
+    }
+    const dayPrefix = targetDay.isoDate === getTodayIsoString() ? '今日' : targetDay.dateDisplay;
+    const destDesc = placedSlotKey ? `${dayPrefix}${getSlotLabel(placedSlotKey)}時段` : `${dayPrefix}額外待辦清單`;
     showToast(`已將「${subj}：${taskText}」自 ${sourceDay.dateDisplay} 順延至${destDesc}`);
   }
   return true;
 }
 
-function rolloverAllOverdueToToday() {
+function rolloverTaskToToday(sourceDayKey, slotKey = '', extraTaskId = '', silentToast = false) {
+  const todayTarget = findDayByKey(getTodayDayCountdown()) || findDayByKey(getTodayIsoString());
+  if (!todayTarget) return false;
+  return rolloverTaskToTargetDate(sourceDayKey, todayTarget.isoDate, slotKey, extraTaskId, silentToast);
+}
+
+function rolloverAllOverdueToTargetDate(targetIso = resolveRolloverTargetIso()) {
   const list = getOverdueIncompleteItems(currentCalendarSubjectFilter);
   if (list.length === 0) return 0;
   let count = 0;
   list.forEach(item => {
     const ok = item.kind === 'slot'
-      ? rolloverTaskToToday(item.dayKey, item.slotKey, '', true)
-      : rolloverTaskToToday(item.dayKey, '', item.extraId, true);
+      ? rolloverTaskToTargetDate(item.dayKey, targetIso, item.slotKey, '', true)
+      : rolloverTaskToTargetDate(item.dayKey, targetIso, '', item.extraId, true);
     if (ok) count += 1;
   });
   if (count > 0) {
     renderHomeView();
     renderMainScheduleTable();
-    renderQuickTimerView();
-    renderAllStatistics();
-    showToast(`已將 ${count} 項過期未完成排程安全順延至今日！`);
+    if (isClassicTimerLayout()) {
+      renderQuickTimerView();
+      renderAllStatistics();
+    }
+    const targetDay = findDayByKey(targetIso);
+    const destLabel = targetIso === getTodayIsoString() ? '今日' : (targetDay ? targetDay.dateDisplay : targetIso);
+    showToast(`已將 ${count} 項過期未完成排程安全順延至 ${destLabel}！`);
   }
   return count;
+}
+
+function rolloverAllOverdueToToday() {
+  return rolloverAllOverdueToTargetDate(getTodayIsoString());
 }
 
 function setCalendarViewMode(mode) {
@@ -4270,8 +4371,11 @@ function setCalendarViewMode(mode) {
   if (monthStepper) monthStepper.classList.toggle('hidden', currentCalendarViewMode !== 'month');
   if (weekStepper) weekStepper.classList.toggle('hidden', currentCalendarViewMode !== 'week');
 
-  renderPureCalendarTable();
-  renderCalendarWeekView();
+  if (currentCalendarViewMode === 'week') {
+    renderCalendarWeekView();
+  } else {
+    renderPureCalendarTable();
+  }
 }
 
 /**
@@ -4517,7 +4621,9 @@ function renderPureCalendarTable() {
  * 渲染專屬行事曆「週視圖 (Week View)」：展開單週 7 天每日排程細節、狀態標籤與快速複製
  */
 function renderCalendarWeekView() {
+  renderCalendarSubjectFilterBar();
   renderCalendarWeeklyRatioBar();
+  renderOverdueRolloverBanner();
   const weekGridEl = document.getElementById('calendarWeekGrid');
   const rangeLabelEl = document.getElementById('calWeekRangeLabel');
   if (!weekGridEl || !appState) return;
@@ -5089,6 +5195,7 @@ function openNotionNoteModal(noteId) {
   const modal = document.getElementById('notionNoteModal');
   if (!note || !modal) return;
 
+  captureModalOpenerFocus();
   currentEditingNoteModalId = noteId;
   const badgeEl = document.getElementById('noteModalSubjectBadge');
   const headingEl = document.getElementById('noteModalHeading');
@@ -5110,6 +5217,7 @@ function openNotionNoteModal(noteId) {
   syncNotionNoteModalButtons(note);
 
   modal.classList.remove('hidden');
+  syncModalBodyScrollLock();
   if (titleInp) setTimeout(() => titleInp.focus(), 60);
 }
 
@@ -5117,6 +5225,8 @@ function closeNotionNoteModal() {
   flushPendingSaveState();
   const modal = document.getElementById('notionNoteModal');
   if (modal) modal.classList.add('hidden');
+  syncModalBodyScrollLock();
+  restoreModalOpenerFocus();
   currentEditingNoteModalId = null;
   renderStudyNotesSection();
 }
@@ -6971,16 +7081,29 @@ function setupEventListeners() {
       }
       return;
     }
+    const rollModeBtn = e.target.closest('[data-rollover-mode]');
+    if (rollModeBtn) {
+      e.preventDefault();
+      currentRolloverTargetMode = rollModeBtn.dataset.rolloverMode || 'today';
+      renderOverdueRolloverBanner();
+      if (currentRolloverTargetMode === 'custom') {
+        const customInp = document.getElementById('rolloverCustomDateInput');
+        if (customInp) setTimeout(() => customInp.focus(), 20);
+      }
+      return;
+    }
     const rollAllBtn = e.target.closest('[data-rollover-all]');
     if (rollAllBtn) {
       e.preventDefault();
+      const targetIso = resolveRolloverTargetIso();
+      const targetLabel = getRolloverTargetShortLabel();
       const count = getOverdueIncompleteItems(currentCalendarSubjectFilter).length;
       if (count > 1 && typeof window.confirm === 'function') {
-        if (!window.confirm(`確定要將 ${count} 項過期未完成排程全部順延至今日嗎？（也可以點下方單一排程旁的「順延至今日」逐筆順延）`)) {
+        if (!window.confirm(`確定要將 ${count} 項過期未完成排程全部順延至${targetLabel}嗎？（也可以點下方單一排程旁的按鈕逐筆順延）`)) {
           return;
         }
       }
-      rolloverAllOverdueToToday();
+      rolloverAllOverdueToTargetDate(targetIso);
       return;
     }
     const rollBtn = e.target.closest('[data-rollover-day]');
@@ -6989,7 +7112,8 @@ function setupEventListeners() {
       const dayKey = rollBtn.dataset.rolloverDay;
       const slotKey = rollBtn.dataset.rolloverSlot || '';
       const extraId = rollBtn.dataset.rolloverExtraId || '';
-      rolloverTaskToToday(dayKey, slotKey, extraId, false);
+      const targetIso = resolveRolloverTargetIso();
+      rolloverTaskToTargetDate(dayKey, targetIso, slotKey, extraId, false);
       return;
     }
     const delExtraBtn = e.target.closest('[data-del-extra-id]');
@@ -7008,9 +7132,30 @@ function setupEventListeners() {
           saveState();
           renderHomeView();
           renderMainScheduleTable();
-          showToast('已刪除待辦事項');
+          showToast('已刪除待辦事項', {
+            actionLabel: '復原',
+            onAction: () => {
+              const undoTs = Date.now();
+              t.deleted = false;
+              t.updatedAt = undoTs;
+              appState.updatedAt = undoTs;
+              saveState();
+              renderHomeView();
+              renderMainScheduleTable();
+              showToast('已復原待辦事項');
+            }
+          });
         }
       }
+    }
+  });
+
+  document.addEventListener('change', (e) => {
+    const target = e.target;
+    if (target && target.id === 'rolloverCustomDateInput' && target.value) {
+      currentRolloverCustomIso = target.value;
+      currentRolloverTargetMode = 'custom';
+      renderOverdueRolloverBanner();
     }
   });
 
@@ -7223,8 +7368,7 @@ function setupEventListeners() {
       if (!pill) return;
       const subj = pill.dataset.calSubj || '';
       currentCalendarSubjectFilter = (currentCalendarSubjectFilter === subj && subj !== '') ? '' : subj;
-      renderPureCalendarTable();
-      renderCalendarWeekView();
+      renderMainScheduleTable();
     });
   }
 
@@ -7323,6 +7467,7 @@ function setupEventListeners() {
 
   if (dailyPrevDayBtn) {
     dailyPrevDayBtn.addEventListener('click', () => {
+      flushPendingSaveState();
       const cur = getCalendarEditorDay();
       if (typeof cur.dayCountdown === 'number') {
         calendarEditorDayKey = Math.min(80, cur.dayCountdown + 1);
@@ -7331,12 +7476,13 @@ function setupEventListeners() {
         d.setDate(d.getDate() - 1);
         calendarEditorDayKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
       }
-      renderPureCalendarTable();
+      highlightSelectedCalendarDayCell(calendarEditorDayKey);
       renderDailyPlanView(calendarEditorDayKey);
     });
   }
   if (dailyNextDayBtn) {
     dailyNextDayBtn.addEventListener('click', () => {
+      flushPendingSaveState();
       const cur = getCalendarEditorDay();
       if (typeof cur.dayCountdown === 'number') {
         calendarEditorDayKey = Math.max(1, cur.dayCountdown - 1);
@@ -7345,21 +7491,23 @@ function setupEventListeners() {
         d.setDate(d.getDate() + 1);
         calendarEditorDayKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
       }
-      renderPureCalendarTable();
+      highlightSelectedCalendarDayCell(calendarEditorDayKey);
       renderDailyPlanView(calendarEditorDayKey);
     });
   }
   if (dailyTodayBtn) {
     dailyTodayBtn.addEventListener('click', () => {
+      flushPendingSaveState();
       calendarEditorDayKey = getTodayDayCountdown();
-      renderPureCalendarTable();
+      highlightSelectedCalendarDayCell(calendarEditorDayKey);
       renderDailyPlanView(calendarEditorDayKey);
     });
   }
   if (dailyDaySelect) {
     dailyDaySelect.addEventListener('change', (e) => {
+      flushPendingSaveState();
       changeDailyPlanDay(e.target.value);
-      renderPureCalendarTable();
+      highlightSelectedCalendarDayCell(calendarEditorDayKey);
     });
   }
   if (dailyCalendarInput) {
@@ -7497,8 +7645,9 @@ function setupEventListeners() {
     });
   }
 
-  // 全域 Escape 鍵監聽：快捷關閉彈窗
+  // 全域快捷鍵：Escape 關閉彈窗；單日彈窗左右鍵切日；非輸入時 1/2/3 切頁、/ 聚焦搜尋
   window.addEventListener('keydown', (e) => {
+    if (isImeComposingEvent(e)) return;
     if (e.key === 'Escape') {
       if (document.activeElement && document.activeElement.classList && document.activeElement.classList.contains('inline-edit-input')) {
         return;
@@ -7514,10 +7663,56 @@ function setupEventListeners() {
       const setModal = document.getElementById('settingsModal');
       if (setModal && !setModal.classList.contains('hidden')) {
         setModal.classList.add('hidden');
+        syncModalBodyScrollLock();
+        restoreModalOpenerFocus();
       }
       const roomModal = document.getElementById('roomSyncModal');
       if (roomModal && !roomModal.classList.contains('hidden')) {
         roomModal.classList.add('hidden');
+        syncModalBodyScrollLock();
+        restoreModalOpenerFocus();
+      }
+      return;
+    }
+
+    if (e.metaKey || e.ctrlKey || e.altKey || isUserEditingText()) return;
+    const activeTag = document.activeElement ? (document.activeElement.tagName || '').toUpperCase() : '';
+    if (activeTag === 'SELECT') return;
+
+    const dayModal = document.getElementById('notionDayModal');
+    const isDayModalOpen = Boolean(dayModal && !dayModal.classList.contains('hidden'));
+    if (isDayModalOpen) {
+      if (e.key === 'ArrowLeft' && dailyPrevDayBtn) {
+        e.preventDefault();
+        dailyPrevDayBtn.click();
+      } else if (e.key === 'ArrowRight' && dailyNextDayBtn) {
+        e.preventDefault();
+        dailyNextDayBtn.click();
+      }
+      return;
+    }
+
+    const anyModalOpen = ['notionNoteModal', 'settingsModal', 'roomSyncModal'].some(id => {
+      const el = document.getElementById(id);
+      return el && !el.classList.contains('hidden');
+    });
+    if (anyModalOpen) return;
+
+    if (e.key === '1') {
+      switchMainTab('home');
+    } else if (e.key === '2') {
+      switchMainTab('calendar-schedule');
+    } else if (e.key === '3') {
+      switchMainTab('memo-goals');
+    } else if (e.key === '/') {
+      e.preventDefault();
+      const targetSearch = currentActiveTab === 'calendar-schedule'
+        ? document.getElementById('searchScheduleInput')
+        : (currentActiveTab === 'memo-goals'
+            ? document.getElementById('studyNotesSearchInput')
+            : document.getElementById('quickAddTaskInput'));
+      if (targetSearch && typeof targetSearch.focus === 'function') {
+        targetSearch.focus();
       }
     }
   });
@@ -7529,19 +7724,25 @@ function setupEventListeners() {
 
   if (openSettingsModalBtn && settingsModal) {
     openSettingsModalBtn.addEventListener('click', () => {
+      captureModalOpenerFocus();
       updateAtmosphereUi();
       settingsModal.classList.remove('hidden');
+      syncModalBodyScrollLock();
     });
   }
   if (closeSettingsModalBtn && settingsModal) {
     closeSettingsModalBtn.addEventListener('click', () => {
       settingsModal.classList.add('hidden');
+      syncModalBodyScrollLock();
+      restoreModalOpenerFocus();
     });
   }
   if (settingsModal) {
     settingsModal.addEventListener('click', (e) => {
       if (e.target === settingsModal) {
         settingsModal.classList.add('hidden');
+        syncModalBodyScrollLock();
+        restoreModalOpenerFocus();
       }
     });
   }
@@ -7815,7 +8016,18 @@ function setupEventListeners() {
           appState.updatedAt = nowTs;
           saveState();
           renderMilestonesSection();
-          showToast('已刪除目標');
+          showToast(`已刪除目標「${ms.title}」`, {
+            actionLabel: '復原',
+            onAction: () => {
+              const undoTs = Date.now();
+              ms.deleted = false;
+              ms.updatedAt = undoTs;
+              appState.updatedAt = undoTs;
+              saveState();
+              renderMilestonesSection();
+              showToast('已復原目標');
+            }
+          });
         }
         return;
       }
@@ -7853,12 +8065,29 @@ function setupEventListeners() {
         const subId = delSubBtn.dataset.delSubId;
         const ms = (appState.milestones || []).find(m => m && m.id === msId && !m.deleted);
         if (ms && Array.isArray(ms.subItems)) {
+          const removedIdx = ms.subItems.findIndex(s => s && s.id === subId);
+          const removedSub = removedIdx >= 0 ? { ...ms.subItems[removedIdx] } : null;
           const nowTs = Date.now();
           ms.subItems = ms.subItems.filter(s => s && s.id !== subId);
           ms.updatedAt = nowTs;
           appState.updatedAt = nowTs;
           saveState();
           renderMilestonesSection();
+          if (removedSub) {
+            showToast(`已刪除子項目「${removedSub.text}」`, {
+              actionLabel: '復原',
+              onAction: () => {
+                const undoTs = Date.now();
+                const insertAt = Math.min(removedIdx, ms.subItems.length);
+                ms.subItems.splice(insertAt, 0, removedSub);
+                ms.updatedAt = undoTs;
+                appState.updatedAt = undoTs;
+                saveState();
+                renderMilestonesSection();
+                showToast('已復原子項目');
+              }
+            });
+          }
         }
       }
     });
@@ -8036,7 +8265,18 @@ function setupEventListeners() {
           appState.updatedAt = nowTs;
           saveState();
           renderStudyNotesSection();
-          showToast('已刪除此則備忘錄');
+          showToast(`已刪除備忘錄「${note.title || '筆記'}」`, {
+            actionLabel: '復原',
+            onAction: () => {
+              const undoTs = Date.now();
+              note.deleted = false;
+              note.updatedAt = undoTs;
+              appState.updatedAt = undoTs;
+              saveState();
+              renderStudyNotesSection();
+              showToast('已復原備忘錄');
+            }
+          });
         }
         return;
       }
@@ -8110,7 +8350,18 @@ function setupEventListeners() {
       appState.updatedAt = nowTs;
       saveState();
       closeNotionNoteModal();
-      showToast('已刪除此則備忘錄');
+      showToast(`已刪除備忘錄「${note.title || '筆記'}」`, {
+        actionLabel: '復原',
+        onAction: () => {
+          const undoTs = Date.now();
+          note.deleted = false;
+          note.updatedAt = undoTs;
+          appState.updatedAt = undoTs;
+          saveState();
+          renderStudyNotesSection();
+          showToast('已復原備忘錄');
+        }
+      });
     });
   }
   const updateModalNoteField = (updater, immediate = false) => {
@@ -9820,18 +10071,51 @@ function setupRoomSyncEventListeners() {
   }
 }
 
-function showToast(message) {
+function showToast(message, options = null) {
   const container = document.getElementById('toastContainer');
   if (!container) return;
+
+  // 限制畫面上最多同時顯示 3 則提示，避免連續操作時堆疊遮擋介面
+  while (container.children && container.children.length >= 3) {
+    const oldest = container.children[0];
+    if (oldest && typeof oldest.remove === 'function') oldest.remove();
+    else break;
+  }
+
   const toast = document.createElement('div');
   toast.className = 'toast';
-  toast.textContent = message;
-  container.appendChild(toast);
-  setTimeout(() => {
+  const msgSpan = document.createElement('span');
+  msgSpan.className = 'toast-msg';
+  msgSpan.textContent = message;
+  toast.appendChild(msgSpan);
+
+  let dismissed = false;
+  const dismiss = () => {
+    if (dismissed) return;
+    dismissed = true;
     toast.style.opacity = '0';
     toast.style.transition = 'opacity 0.25s ease';
-    setTimeout(() => toast.remove(), 260);
-  }, 2800);
+    setTimeout(() => {
+      if (typeof toast.remove === 'function') toast.remove();
+    }, 260);
+  };
+
+  const hasAction = Boolean(options && options.actionLabel && typeof options.onAction === 'function');
+  if (hasAction) {
+    const actionBtn = document.createElement('button');
+    actionBtn.type = 'button';
+    actionBtn.className = 'toast-action-btn';
+    actionBtn.textContent = options.actionLabel;
+    actionBtn.addEventListener('click', () => {
+      dismiss();
+      try { options.onAction(); } catch (err) { console.error('Toast action error:', err); }
+    });
+    toast.appendChild(actionBtn);
+  }
+
+  container.appendChild(toast);
+  const duration = (options && Number(options.duration)) || (hasAction ? 5000 : 2800);
+  setTimeout(dismiss, duration);
 }
 
 /**
@@ -9956,7 +10240,7 @@ if (typeof document !== 'undefined') {
   // 註冊 PWA Service Worker (支援離線秒開與快取)
   if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('sw.js?v=20261117_v21').then((reg) => {
+      navigator.serviceWorker.register('sw.js?v=20261117_v22').then((reg) => {
         console.log('PWA ServiceWorker registered:', reg.scope);
       }).catch((err) => {
         console.warn('PWA registration warning:', err);
